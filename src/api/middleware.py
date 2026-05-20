@@ -1,18 +1,249 @@
 """API middleware components."""
 
-import time
 import logging
-from typing import Callable
+import time
+import zlib
+from typing import Awaitable, Callable, Dict, List, MutableMapping, Tuple
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
 
+Scope = MutableMapping[str, object]
+Message = MutableMapping[str, object]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+HeaderList = List[Tuple[bytes, bytes]]
+
+
+class BodyGuardRejection(Exception):
+    def __init__(self, status_code: int, reason: str):
+        super().__init__(reason)
+        self.status_code = status_code
+        self.reason = reason
+
+
+class BodyGuardMiddleware:
+    """Reject unsafe gzip bodies before the app handler runs."""
+
+    state_key = "_body_guard_active"
+
+    def __init__(
+        self,
+        app,
+        max_compressed_bytes: int = 2 * 1024 * 1024,
+        max_decompressed_bytes: int = 8 * 1024 * 1024,
+        max_expansion_ratio: int = 30,
+    ):
+        if max_compressed_bytes <= 0:
+            raise ValueError("max_compressed_bytes must be positive")
+        if max_decompressed_bytes <= 0:
+            raise ValueError("max_decompressed_bytes must be positive")
+        if max_expansion_ratio <= 0:
+            raise ValueError("max_expansion_ratio must be positive")
+
+        self.app = app
+        self.max_compressed_bytes = max_compressed_bytes
+        self.max_decompressed_bytes = max_decompressed_bytes
+        self.max_expansion_ratio = max_expansion_ratio
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        state = self._request_state(scope)
+        state[self.state_key] = True
+
+        try:
+            if not self._is_gzip_request(scope):
+                await self.app(scope, receive, send)
+                return
+
+            try:
+                decompressed_body = await self._decompress_request_body(
+                    receive,
+                )
+            except BodyGuardRejection as exc:
+                logger.warning("Rejected gzip request body: %s", exc.reason)
+                await self._send_rejection(send, exc.status_code)
+                return
+
+            guarded_scope = self._scope_for_decompressed_body(
+                scope,
+                len(decompressed_body),
+            )
+            replay_receive = self._receive_from_body(decompressed_body)
+            await self.app(
+                guarded_scope,
+                replay_receive,
+                self._guarded_send(send, "accepted"),
+            )
+        finally:
+            state.pop(self.state_key, None)
+
+    def _request_state(self, scope: Scope) -> Dict[str, object]:
+        state = scope.setdefault("state", {})
+        if not isinstance(state, dict):
+            return {}
+        return state
+
+    def _is_gzip_request(self, scope: Scope) -> bool:
+        encodings: List[bytes] = []
+        for name, value in self._headers(scope):
+            if name.lower() == b"content-encoding":
+                encodings.extend(
+                    part.strip().lower() for part in value.split(b",")
+                )
+        return b"gzip" in encodings
+
+    async def _decompress_request_body(self, receive: Receive) -> bytes:
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        chunks: List[bytes] = []
+        compressed_size = 0
+        decompressed_size = 0
+
+        while True:
+            message = await receive()
+            message_type = message.get("type")
+
+            if message_type == "http.disconnect":
+                raise BodyGuardRejection(400, "client_disconnected")
+            if message_type != "http.request":
+                raise BodyGuardRejection(400, "invalid_asgi_message")
+
+            chunk = message.get("body", b"") or b""
+            if not isinstance(chunk, bytes):
+                raise BodyGuardRejection(400, "invalid_body_chunk")
+
+            compressed_size += len(chunk)
+            if compressed_size > self.max_compressed_bytes:
+                raise BodyGuardRejection(413, "compressed_size_exceeded")
+
+            try:
+                remaining = self.max_decompressed_bytes - decompressed_size + 1
+                data = decompressor.decompress(chunk, remaining)
+            except zlib.error:
+                raise BodyGuardRejection(400, "invalid_gzip")
+
+            chunks.append(data)
+            decompressed_size += len(data)
+            if (
+                decompressed_size > self.max_decompressed_bytes
+                or decompressor.unconsumed_tail
+            ):
+                raise BodyGuardRejection(413, "decompressed_size_exceeded")
+
+            if not message.get("more_body", False):
+                break
+
+        try:
+            flushed = decompressor.flush()
+        except zlib.error:
+            raise BodyGuardRejection(400, "invalid_gzip")
+
+        chunks.append(flushed)
+        decompressed_size += len(flushed)
+
+        if decompressed_size > self.max_decompressed_bytes:
+            raise BodyGuardRejection(413, "decompressed_size_exceeded")
+        if not decompressor.eof or decompressor.unused_data:
+            raise BodyGuardRejection(400, "invalid_gzip")
+        max_expanded = compressed_size * self.max_expansion_ratio
+        if compressed_size and decompressed_size > max_expanded:
+            raise BodyGuardRejection(413, "expansion_ratio_exceeded")
+
+        return b"".join(chunks)
+
+    def _scope_for_decompressed_body(
+        self,
+        scope: Scope,
+        content_length: int,
+    ) -> Scope:
+        guarded_scope = dict(scope)
+        headers: HeaderList = [
+            (name, value)
+            for name, value in self._headers(scope)
+            if name.lower() not in {b"content-encoding", b"content-length"}
+        ]
+        encoded_length = str(content_length).encode("ascii")
+        headers.append((b"content-length", encoded_length))
+        guarded_scope["headers"] = headers
+        return guarded_scope
+
+    def _receive_from_body(self, body: bytes) -> Receive:
+        sent = False
+
+        async def receive() -> Message:
+            nonlocal sent
+            if sent:
+                return {
+                    "type": "http.request",
+                    "body": b"",
+                    "more_body": False,
+                }
+            sent = True
+            return {
+                "type": "http.request",
+                "body": body,
+                "more_body": False,
+            }
+
+        return receive
+
+    def _guarded_send(self, send: Send, result: str) -> Send:
+        async def guarded(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"x-body-guard", result.encode("ascii")))
+                message = dict(message)
+                message["headers"] = headers
+            await send(message)
+
+        return guarded
+
+    async def _send_rejection(self, send: Send, status_code: int) -> None:
+        body = b"Request body rejected"
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status_code,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"x-body-guard", b"rejected"),
+                ],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": body,
+                "more_body": False,
+            }
+        )
+
+    def _headers(self, scope: Scope) -> HeaderList:
+        return list(scope.get("headers") or [])
+
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
+        if (
+            request.url.path.startswith("/api/v2")
+            and request.url.path != "/api/v2/auth/token"
+        ):
             token = request.headers.get("Authorization", "")
             if not token.startswith("Bearer "):
                 return Response(status_code=401, content="Unauthorized")
@@ -26,14 +257,20 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.window = window
         self._requests = {}
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         client_ip = request.client.host if request.client else "unknown"
         now = time.time()
 
         if client_ip not in self._requests:
             self._requests[client_ip] = []
 
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if now - t < self.window]
+        self._requests[client_ip] = [
+            t for t in self._requests[client_ip] if now - t < self.window
+        ]
 
         if len(self._requests[client_ip]) >= self.max_requests:
             return Response(status_code=429, content="Too many requests")
@@ -43,11 +280,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         start = time.time()
         response = await call_next(request)
         duration = time.time() - start
-        logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+        logger.info(
+            "%s %s %s %.3fs",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration,
+        )
         return response
 
 # 2019-03-01T18:35:19 update
