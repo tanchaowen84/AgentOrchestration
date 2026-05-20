@@ -1,54 +1,170 @@
 """CLI entry point for the agent orchestrator."""
 
 import argparse
+import json
 import sys
+from pathlib import Path
 
-from src.common.config import Config
+import yaml
+
 from src.common.logging import configure_logging
+from src.sdk.client import OrchestratorClient
 
 
-def cli():
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+
+
+class ManifestError(ValueError):
+    pass
+
+
+def load_manifest(path):
+    manifest_path = Path(path)
+    try:
+        content = manifest_path.read_text()
+    except FileNotFoundError as exc:
+        raise ManifestError(f"Manifest not found: {path}") from exc
+    except OSError as exc:
+        raise ManifestError(f"Unable to read manifest: {exc}") from exc
+
+    try:
+        if manifest_path.suffix.lower() in {".yaml", ".yml"}:
+            manifest = yaml.safe_load(content)
+        else:
+            manifest = json.loads(content)
+    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+        raise ManifestError(f"Invalid manifest: {exc}") from exc
+
+    if not isinstance(manifest, dict):
+        raise ManifestError("Manifest must be a JSON or YAML object")
+    return manifest
+
+
+def is_error_response(response):
+    if not isinstance(response, dict):
+        return False
+    if "error" in response:
+        return True
+
+    status = response.get("status_code", response.get("status"))
+    if isinstance(status, int) and status >= 400:
+        return True
+    if isinstance(status, str) and status.lower() in {"error", "failed"}:
+        return True
+    return False
+
+
+def handle_init(args):
+    print(f"Initializing project: {args.name}")
+    return EXIT_OK
+
+
+def handle_deploy(args):
+    try:
+        manifest = load_manifest(args.manifest)
+    except ManifestError as exc:
+        print(f"Deploy failed: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    print(f"Deploying agent from manifest: {args.manifest}")
+    try:
+        response = OrchestratorClient().deploy_agent(manifest)
+    except Exception as exc:
+        print(f"Deploy failed: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if is_error_response(response):
+        message = response.get("message") or response.get("error")
+        print(f"Deploy failed: {message}", file=sys.stderr)
+        return EXIT_ERROR
+
+    deployment_id = response.get("deployment_id") or response.get("id")
+    if deployment_id:
+        print(f"Deployment accepted: {deployment_id}")
+    else:
+        print("Deployment accepted")
+    return EXIT_OK
+
+
+def handle_status(args):
+    print("Checking agent status...")
+    return EXIT_OK
+
+
+def handle_logs(args):
+    print(f"Fetching logs for agent: {args.agent_id}")
+    return EXIT_OK
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description="Agent Orchestrator CLI")
     parser.add_argument("--config", "-c", help="Path to config file")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Enable verbose output",
+    )
 
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    subparsers = parser.add_subparsers(
+        dest="command",
+        help="Available commands",
+    )
 
-    init_parser = subparsers.add_parser("init", help="Initialize a new project")
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Initialize a new project",
+    )
     init_parser.add_argument("name", help="Project name")
+    init_parser.set_defaults(handler=handle_init)
 
     deploy_parser = subparsers.add_parser("deploy", help="Deploy an agent")
     deploy_parser.add_argument("manifest", help="Path to agent manifest file")
+    deploy_parser.set_defaults(handler=handle_deploy)
 
     status_parser = subparsers.add_parser("status", help="Show agent status")
-    status_parser.add_argument("--watch", "-w", action="store_true", help="Watch mode")
+    status_parser.add_argument(
+        "--watch",
+        "-w",
+        action="store_true",
+        help="Watch mode",
+    )
+    status_parser.set_defaults(handler=handle_status)
 
     logs_parser = subparsers.add_parser("logs", help="View agent logs")
     logs_parser.add_argument("agent_id", help="Agent ID")
-    logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
+    logs_parser.add_argument(
+        "--tail",
+        "-t",
+        type=int,
+        default=50,
+        help="Number of lines",
+    )
+    logs_parser.set_defaults(handler=handle_logs)
 
-    args = parser.parse_args()
+    return parser
+
+
+def cli(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not hasattr(args, "handler"):
+        parser.print_help()
+        return EXIT_ERROR
 
     if args.verbose:
         configure_logging("DEBUG")
     else:
         configure_logging("INFO")
 
-    if args.command == "init":
-        print(f"Initializing project: {args.name}")
-    elif args.command == "deploy":
-        print(f"Deploying agent from manifest: {args.manifest}")
-    elif args.command == "status":
-        print("Checking agent status...")
-    elif args.command == "logs":
-        print(f"Fetching logs for agent: {args.agent_id}")
-    else:
-        parser.print_help()
-        sys.exit(1)
+    return args.handler(args)
 
 
 if __name__ == "__main__":
-    cli()
+    sys.exit(cli())
 
 # 2019-01-03T18:44:00 update
 

@@ -1,8 +1,13 @@
 """Command-line interface module."""
 
-from .main import cli
-
 __all__ = ["cli"]
+
+
+def __getattr__(name):
+    if name == "cli":
+        from .main import cli
+        return cli
+    raise AttributeError(name)
 
 # 2019-03-06T18:02:23 update
 
