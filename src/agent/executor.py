@@ -13,7 +13,12 @@ class AgentExecutor:
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._results: Dict[str, Any] = {}
 
-    async def execute(self, agent_id: str, task: Dict[str, Any], handler: Callable) -> str:
+    async def execute(
+        self,
+        agent_id: str,
+        task: Dict[str, Any],
+        handler: Callable,
+    ) -> str:
         execution_id = str(uuid4())
         async with self._semaphore:
             task_obj = asyncio.create_task(
@@ -23,21 +28,48 @@ class AgentExecutor:
             try:
                 result = await task_obj
                 self._results[execution_id] = result
+            except asyncio.CancelledError:
+                self._results[execution_id] = self._cancelled_result(
+                    execution_id, agent_id, task, 0.0
+                )
             except Exception as e:
                 self._results[execution_id] = {"error": str(e)}
             finally:
                 self._active_tasks.pop(execution_id, None)
         return execution_id
 
-    async def _run_execution(self, exec_id: str, agent_id: str, task: Dict, handler: Callable) -> Any:
+    async def _run_execution(
+        self,
+        exec_id: str,
+        agent_id: str,
+        task: Dict,
+        handler: Callable,
+    ) -> Any:
         start = time.time()
-        result = await handler(agent_id, task)
+        try:
+            result = await handler(agent_id, task)
+        except asyncio.CancelledError:
+            duration = time.time() - start
+            return self._cancelled_result(exec_id, agent_id, task, duration)
         duration = time.time() - start
         return {
             "execution_id": exec_id,
             "agent_id": agent_id,
             "task_id": task.get("id"),
             "result": result,
+            "duration": duration,
+            "timestamp": time.time(),
+        }
+
+    def _cancelled_result(
+        self, exec_id: str, agent_id: str, task: Dict, duration: float
+    ) -> Dict[str, Any]:
+        return {
+            "execution_id": exec_id,
+            "agent_id": agent_id,
+            "task_id": task.get("id"),
+            "status": "cancelled",
+            "error": "Execution cancelled",
             "duration": duration,
             "timestamp": time.time(),
         }
@@ -56,7 +88,9 @@ class AgentExecutor:
         for task in self._active_tasks.values():
             task.cancel()
         if self._active_tasks:
-            await asyncio.gather(*self._active_tasks.values(), return_exceptions=True)
+            await asyncio.gather(
+                *self._active_tasks.values(), return_exceptions=True
+            )
 
 # 2019-01-31T14:19:34 update
 
