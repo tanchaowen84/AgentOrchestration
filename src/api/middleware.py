@@ -1,53 +1,178 @@
 """API middleware components."""
 
-import time
 import logging
-from typing import Callable
+import math
+import time
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class RateLimitState:
+    allowed: bool
+    client: str
+    limit: int
+    remaining: int
+    reset_after: int
+
+
+_rate_limit_state: ContextVar[Optional[RateLimitState]] = ContextVar(
+    "rate_limit_state",
+    default=None,
+)
+
+
+def current_rate_limit_state() -> Optional[RateLimitState]:
+    return _rate_limit_state.get()
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
+        if (
+            request.url.path.startswith("/api/v2")
+            and request.url.path != "/api/v2/auth/token"
+        ):
             token = request.headers.get("Authorization", "")
             if not token.startswith("Bearer "):
                 return Response(status_code=401, content="Unauthorized")
         return await call_next(request)
 
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, max_requests: int = 100, window: int = 60):
-        super().__init__(app)
+class RateLimitMiddleware:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_requests: int = 100,
+        window: int = 60,
+    ):
+        self.app = app
         self.max_requests = max_requests
         self.window = window
-        self._requests = {}
+        self._requests: Dict[str, List[float]] = {}
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        client_ip = request.client.host if request.client else "unknown"
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        state = self._check(scope)
+        state_handle = _rate_limit_state.set(state)
+        try:
+            if not state.allowed:
+                logger.warning(
+                    "Rate limit exceeded for %s %s from %s",
+                    scope.get("method", ""),
+                    scope.get("path", ""),
+                    state.client,
+                )
+                await self._reject(send, state)
+                return
+
+            async def send_with_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers", []))
+                    headers.extend(self._headers(state))
+                    message = dict(message)
+                    message["headers"] = headers
+                await send(message)
+
+            await self.app(scope, receive, send_with_headers)
+        finally:
+            _rate_limit_state.reset(state_handle)
+
+    def _check(self, scope: Scope) -> RateLimitState:
+        client = self._client(scope)
         now = time.time()
+        active = [
+            seen_at
+            for seen_at in self._requests.get(client, [])
+            if now - seen_at < self.window
+        ]
+        allowed = len(active) < self.max_requests
 
-        if client_ip not in self._requests:
-            self._requests[client_ip] = []
+        if allowed:
+            active.append(now)
 
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if now - t < self.window]
+        self._requests[client] = active
+        remaining = max(self.max_requests - len(active), 0)
+        reset_after = 0
+        if active:
+            reset_after = max(math.ceil(self.window - (now - active[0])), 0)
 
-        if len(self._requests[client_ip]) >= self.max_requests:
-            return Response(status_code=429, content="Too many requests")
+        return RateLimitState(
+            allowed=allowed,
+            client=client,
+            limit=self.max_requests,
+            remaining=remaining,
+            reset_after=int(reset_after),
+        )
 
-        self._requests[client_ip].append(now)
-        return await call_next(request)
+    def _client(self, scope: Scope) -> str:
+        client = scope.get("client")
+        if isinstance(client, tuple) and client:
+            return str(client[0])
+        return "unknown"
+
+    def _headers(self, state: RateLimitState) -> List[Tuple[bytes, bytes]]:
+        headers = [
+            (b"x-ratelimit-limit", str(state.limit).encode("ascii")),
+            (b"x-ratelimit-remaining", str(state.remaining).encode("ascii")),
+            (b"x-ratelimit-reset", str(state.reset_after).encode("ascii")),
+        ]
+        if not state.allowed:
+            headers.append((
+                b"retry-after",
+                str(state.reset_after).encode("ascii"),
+            ))
+        return headers
+
+    async def _reject(self, send: Send, state: RateLimitState) -> None:
+        headers = [(b"content-type", b"text/plain; charset=utf-8")]
+        headers.extend(self._headers(state))
+        await send({
+            "type": "http.response.start",
+            "status": 429,
+            "headers": headers,
+        })
+        await send({
+            "type": "http.response.body",
+            "body": b"Too many requests",
+        })
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         start = time.time()
         response = await call_next(request)
         duration = time.time() - start
-        logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+        logger.info(
+            "%s %s %s %.3fs",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration,
+        )
         return response
 
 # 2019-03-01T18:35:19 update
