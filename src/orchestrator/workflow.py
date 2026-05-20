@@ -1,8 +1,14 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
 from enum import Enum
+import logging
+import math
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_MATRIX_EXPANSION = 256
 
 
 class StepStatus(Enum):
@@ -13,34 +19,120 @@ class StepStatus(Enum):
     SKIPPED = "skipped"
 
 
+class WorkflowLifecycleError(ValueError):
+    """Raised when a workflow graph is changed after execution has started."""
+
+
+class MatrixExpansionLimitError(ValueError):
+    """Raised when a step matrix would expand beyond workflow policy limits."""
+
+
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        matrix: Optional[Dict[str, List[Any]]] = None,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.matrix = matrix or {}
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
 
+    @property
+    def matrix_expansion_count(self) -> int:
+        if not self.matrix:
+            return 1
+        return math.prod(len(values) for values in self.matrix.values())
+
 
 class Workflow:
-    def __init__(self, name: str, description: str = ""):
+    def __init__(
+        self,
+        name: str,
+        description: str = "",
+        max_matrix_expansion: int = DEFAULT_MAX_MATRIX_EXPANSION,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.description = description
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.max_matrix_expansion = max_matrix_expansion
+        self.audit_log: List[Dict[str, Any]] = []
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
+        if self.status is not StepStatus.PENDING:
+            self._record_rejection(
+                step,
+                "workflow_not_pending",
+                {"status": self.status.value},
+            )
+            raise WorkflowLifecycleError(
+                "workflow steps cannot be changed after execution starts"
+            )
+
+        self._validate_matrix_expansion(step)
         self.steps.append(step)
         self._step_map[step.id] = step
         return self
 
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
         return self._step_map.get(step_id)
+
+    def _validate_matrix_expansion(self, step: WorkflowStep) -> None:
+        for key, values in step.matrix.items():
+            if not isinstance(values, list) or not values:
+                self._record_rejection(
+                    step,
+                    "invalid_matrix_dimension",
+                    {"dimension": key},
+                )
+                raise MatrixExpansionLimitError(
+                    f"matrix dimension '{key}' must be a non-empty list"
+                )
+
+        expansion_count = step.matrix_expansion_count
+        if expansion_count > self.max_matrix_expansion:
+            self._record_rejection(
+                step,
+                "matrix_expansion_limit_exceeded",
+                {
+                    "expansion_count": expansion_count,
+                    "limit": self.max_matrix_expansion,
+                    "dimension_count": len(step.matrix),
+                },
+            )
+            message = (
+                f"matrix expansion count {expansion_count} exceeds "
+                f"limit {self.max_matrix_expansion}"
+            )
+            raise MatrixExpansionLimitError(message)
+
+    def _record_rejection(
+        self,
+        step: WorkflowStep,
+        reason: str,
+        details: Dict[str, Any],
+    ) -> None:
+        event = {
+            "event": "workflow_step_rejected",
+            "workflow_id": self.id,
+            "step_id": step.id,
+            "step_name": step.name,
+            "reason": reason,
+            "details": details,
+        }
+        self.audit_log.append(event)
+        logger.warning("Rejected workflow step %s: %s", step.name, reason)
 
 
 class WorkflowManager:
